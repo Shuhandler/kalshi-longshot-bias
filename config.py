@@ -1,5 +1,5 @@
 """
-Settings shared by sample.py, replicate.py and the later backtest scripts.
+Settings shared by sample.py, replicate.py, calibration.py and backtest.py.
 
 Every constant is defined once here. download_data.py keeps its own download settings at its top.
 """
@@ -33,20 +33,20 @@ SNAPSHOT_DAYS = 10          # prices at the last trade and 1 to 10 days before i
 #   maker = round up(M x 0.0175 x C x P x (1 - P)), only on series with fee type quadratic_with_maker_fees
 # The paper (section 3.3) prices the round-up to the cent on an order of 100 contracts; we keep that convention.
 # Kalshi now rounds to $0.000001 per fill with a per-order accumulator, so this slightly overstates small fees.
+# backtest.py rounds up to the cent on each actual order or fill, with the rate from the dated schedule (else 0.07 / 0).
 TAKER_FEE_RATE = 0.07
 MAKER_FEE_RATE = 0.0175
 FEE_ORDER_SIZE = 100
 MAKER_FEES_START = dt.datetime(2025, 5, 1, tzinfo=dt.timezone.utc)   # paper: makers paid nothing before May 2025
 PAPER_FLAT_FEES = True      # paper period: the paper's flat 0.07 taker fee, no maker fee, no multipliers
 
-# --- Interest (Kalshi APY page, read 2026-11-14): 3.50% on cash and open positions marked at last price,
+# --- Interest (Kalshi APY page, read 2026-11-14): 3.50% on cash and open positions marked at last price (backtest.py: on
+#     cash plus open cost),
 #     "variable and can change at any time"; no rate history is published. Report results at both bounds. ---
 INTEREST_RATES = (0.0, 0.035)
 
-# --- Strategy ---
+# --- Favourite band (replicate.py's favourites table and the backtest's price band, inclusive) ---
 FAVOURITE_MIN, FAVOURITE_MAX = 0.85, 0.97
-MIN_DAYS_TO_CLOSE, MAX_DAYS_TO_CLOSE = 1, 21
-EVENT_CAP = 0.03
 
 # --- Table 2 price ranges. Symmetric around 50c: "41c-50c" holds 41-49c and "50c-59c" holds 50-59c,
 #     which is how the paper's counts add up. ---
@@ -81,11 +81,29 @@ PAPER = {
     "table_10_maker_share": [43.5, 46.7, 48.9, 47.8, 49.5, 50.4, 52.2, 51.1, 53.3, 56.5],
 }
 
-# --- Backtest (backtest.py). Chosen on the paper period only, then frozen for the one out-of-sample run. ---
-START_NAV = 100_000                 # dollars (Jordan, 2026-11-15)
-MIN_DAY_VOLUME = 500                # contracts traded on the entry day (that day's candle), so we only buy what trades
-MAX_ENTRY_SPREAD = 0.05             # bid-ask spread on the entry day's candle; wider quotes are stale or one-sided (Jordan, 2026-11-15)
-VOLUME_SHARE = 0.10                 # at most this share of the entry day's traded volume
-CATEGORY_CAP = 0.20                 # open positions per category, share of NAV (cost basis)
-MAKER_ORDER_DAYS = 1                # a maker order rests this many days after it is posted, then is cancelled
-FOCUS_CATEGORIES = ["Climate & Weather", "Politics", "Financials", "Entertainment"]   # strategies B and D
+# --- Backtest (backtest.py, PLAN step 8; the final rules of backtest_v2.ipynb, Jordan 2026-12-02). Paper period only. ---
+BACKTEST_START = dt.date(2022, 7, 1)     # first daily decision (00:00 New York); 12 months of history exist from July 2021
+BACKTEST_END = dt.date(2025, 4, 30)      # last daily decision
+BOUNDARY_DATE = "2025-05-01"             # valuation at 00:00 New York; nothing at or after it is used
+START_NAV = 100_000                      # dollars per account (Taker and Maker)
+MIN_DAYS_TO_CLOSE, MAX_DAYS_TO_CLOSE = 1, 21   # days to the scheduled close (expected_expiration_time)
+MIN_OBSERVED_CONTRACTS = 1_000           # contracts traded in the market before the decision (from data/trades)
+MAX_ENTRY_SPREAD = 0.20                  # bid-ask spread on the decision's candle (and on each hourly maker quote)
+EVENT_CAP = 0.03                         # share of NAV per event (open cost and fees, plus orders placed that day)
+CATEGORY_CAP = 0.20                      # share of NAV per Kalshi category: limits correlated exposure
+CATEGORY_DAY_CAP = 0.04                  # share of NAV per (category, settlement date): same-day bets like CPI release days
+VAR_LEVEL = 0.95                         # daily historical VaR and expected shortfall
+ESTIMATES = {"excess Sharpe": 1.0, "max drawdown": 0.20, "daily VaR 95%": 0.005, "daily ES 95%": 0.01,
+             "worst week": -0.07, "hit rate": 0.91, "turnover (x/yr)": 3.0}   # Jordan's pre-backtest estimates
+
+# --- Calibration model (calibration.py, PLAN step 9). Refitted every day; the procedure is fixed, the coefficients are not. ---
+TRAIN_DAYS = 365                         # rolling window: rows observed in the previous 365 days and settled before the decision
+MIN_CATEGORY_EVENTS = 25                 # a category is fitted (and traded) that day only with this many events in its window
+RIDGE = 10.0                             # penalty λ/2·Σ(slope − 1)² + λ/2·(10·b_days)²; about 23 rows of "price is right" at 90c
+ENTRY_Z = 1.96                           # trade only if sigmoid(η − ENTRY_Z·se) beats the all-in cost per contract
+
+# --- Plots: one fixed colour per Kalshi category (tab10 for the categories the model fits, lighter tab20 shades for the rest) ---
+CATEGORY_COLORS = {"Climate and Weather": "#17becf", "Crypto": "#8c564b", "Economics": "#1f77b4", "Elections": "#9467bd",
+                   "Entertainment": "#ff7f0e", "Financials": "#2ca02c", "Health": "#e377c2", "Politics": "#d62728",
+                   "Science and Technology": "#bcbd22", "Sports": "#7f7f7f", "Commodities": "#c49c94", "Companies": "#98df8a",
+                   "Mentions": "#c5b0d5", "Transportation": "#ffbb78", "World": "#aec7e8"}

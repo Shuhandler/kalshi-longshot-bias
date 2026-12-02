@@ -1,18 +1,12 @@
 # Kalshi favourite-longshot replication plan
 
-2026-11-11 · Jordan Shuhandler
-
-Copied from the Claude Doc "Kalshi favourite-longshot replication plan"
-(https://claude.ai/artifact/877yP43FMri2Lyx6zdkM7u). The only change is that the
-notebook lives in this repo rather than the Module 3 folder.
-
 ## Goal and scope
 
-The project has three layers, built in order: **replicate** the paper's main tables on its own sample (Kalshi, 2021 to April 2025), **extend** the same tables out of sample (May 2025 to October 2026), then **trade** the finding as a weekly-rebalanced favourite-buying portfolio with a calibration model as the improvement step.
+The project has three layers, built in order: **replicate** the paper's main tables on its own sample (Kalshi, 2021 to April 2025), **extend** the same tables out of sample (May 2025 to October 2026), then **trade** the finding as a daily favourite-buying portfolio driven by a calibration model.
 
 The paper is [Bürgi, Deng and Whelan, "Makers and Takers: The Economics of the Kalshi Prediction Market"](https://www.karlwhelan.com/Papers/Kalshi.pdf) (Jan 2026 version; earlier [UCD WP25/19](https://www.ucd.ie/economics/t4media/WP2025_19.pdf)). It is descriptive: it measures returns by price and by maker/taker side, but never tests a trading strategy, so layer 3 is our own construction.
 
-The code is plain Python scripts: `download_data.py` pulls the Kalshi data, and `config.py`, `stats.py`, `sample.py` and `replicate.py` (later `backtest.py` and `calibration.py`) do the cleaning and evaluation (see the code structure section). They use plain pandas, Polars, statsmodels and matplotlib, and do not depend on the research toolkit.
+The code is plain Python scripts: `download_data.py` pulls the Kalshi data, and `config.py`, `stats.py`, `sample.py`, `replicate.py`, `calibration.py` and `backtest.py` do the cleaning and evaluation (see the code structure section). They use plain pandas, Polars, statsmodels, scipy and matplotlib, and do not depend on the research toolkit.
 
 ## Decisions to make before building
 
@@ -24,9 +18,9 @@ These are the design choices worth settling first; the suggested default is list
 | Snapshot times | Final price only, or prices N days before close | The paper's pre-closing days for replication; daily snapshots for the strategy |
 | Sports | Exclude, include, or separate check | Exclude from the main results, report separately |
 | Out-of-sample window | May 2025 to latest settled, or a fixed end date | May 2025 to 31 Oct 2026, frozen once chosen |
-| Strategy execution | Taker (cross the spread) or maker (rest at the bid) | Taker as the main case, maker as a sensitivity |
-| Position sizing | Equal per event, or scaled by model edge | Equal per event with 3% event cap and a category cap |
-| Storage format | CSV or Parquet via Polars | Parquet via Polars (no pyarrow needed) |
+| Strategy execution | Taker (cross the spread) or maker (rest at the bid) | Taker as the main case; maker (bid + 1c, re-quoted hourly) alongside |
+| Position sizing | Equal per event, or scaled by model edge | Equal cash split with caps: 3% per event, 20% per category, 4% per category and settlement day |
+| Storage format | CSV or Parquet via Polars | Parquet via Polars |
 
 ## Step-by-step plan
 
@@ -37,13 +31,13 @@ These are the design choices worth settling first; the suggested default is list
 5. **Build the paper's sample.** Apply its filters: at least $1,000 final volume, final spread of 20c or less, open at least 24 hours, hourly crypto and index markets excluded, sample ending April 2025. Create one row per contract side (Yes and No) per snapshot. Check your counts against the paper's 46,282 contracts and 12,403 events.
 6. **Replicate the main results.** Win rate and average return by 10c price bucket, before and after the taker fee; the overall average return (about -20% before fees; the paper gives no all-contract post-fee figure); the regression of returns on price; maker vs taker average returns using the trade-level taker side; results by category and by year.
 7. **Extend out of sample.** Rerun step 6 unchanged on May 2025 to October 2026. This is the first real test: does the bias still exist after publication, and is it weaker?
-8. **Backtest the rules-based strategy.** Weekly, buy the leading side of qualifying non-sports contracts priced 85–97c with 1–21 days to close, measured from the date in the event ticker (`scheduled_close`, fixed at listing; the final close and the expected expiration both leak the outcome), using liquidity measured on the entry date. Equal weight per event, 3% event cap, category cap, hold to settlement, taker fees in force on the trade date and the spread. Interest on cash and open positions (marked at last price) at 0% and at 3.5% as bounds: Kalshi's current rate is 3.5%, but it is variable and no rate history is published. Report annual return, volatility, Sharpe, maximum drawdown, VaR and expected shortfall, hit rate and worst week, all computed in `backtest.py`.
-9. **Add the calibration model.** Fit a logistic regression of win on log-odds of price, days to close and category using only pre-May-2025 data, check calibration, freeze it, and trade only where the predicted edge beats costs. Compare it with step 8 out of sample.
+8. **Backtest favourite buying (`backtest.py`; the final rules of `backtest_v2.ipynb`, Jordan 2026-12-02).** Taker and Maker accounts of $100,000 decide every day at 00:00 New York from 1 July 2022 to 30 April 2025 and are valued at 1 May 2025; nothing at or after that boundary is used. Universe: binary settled markets with a Kalshi category, open at least 24 hours, at least 1,000 contracts traded before the decision, spread of 20c or less, 1 to 21 days to `expected_expiration_time`, both sides, each strategy's price 85–97c (Taker: the ask; Maker: bid + 1c, capped at ask − 1c). Entry when the model's lower bound beats the all-in cost (step 9). Sizing: the equal split of cash over the day's candidates, capped at 3% of NAV per event, 20% per category and 4% per category and settlement date, each room split equally among its candidates; buy each market once and hold to settlement. Taker fills in full at the daily closing ask; Maker re-quotes every hour from the hourly candles and fills only on later, non-block, opposing prints. Fees from the dated schedule (else 0.07 taker, 0 maker), rounded up per order or fill. Interest at 0% and 3.5% on cash and open cost, as bounds: Kalshi's current rate is 3.5%, but it is variable and no rate history is published. Report total return, CAGR, volatility, excess Sharpe, maximum drawdown, daily VaR and expected shortfall, worst week, hit rate, turnover, returns by year, P&L by category, capital deployed, the Taker cost split (edge at mid, spread, fees) and signal efficacy.
+9. **Calibration model, refitted every day (`calibration.py`).** logit(q̂) = (b_category + b_days · days to close) · logit(mid), no intercept, one slope per Kalshi category (never a pooled slope). Each day it is refitted on the previous 365 days of universe rows with a mid of 85–97c that settled before the decision, with equal weight. A category is fitted and traded that day only with at least 25 distinct events in its window. Ridge-penalised maximum likelihood (λ = 10): slopes are pulled toward 1 (price is right) and b_days toward 0. The lower bound q_lo = sigmoid(η − 1.96·se), with se from the inverse Hessian of the fit, must beat the strategy's price plus fee. Every day is traded with a model that has seen nothing settled on or after it, so the series is walk-forward. Only the paper period is run for now.
 10. **Write up.** Strategy summary, origin, replication results, out-of-sample results, backtest, improvement, and a judgment section on skew, capacity, crowding and legal risk.
 
 ## Code structure
 
-The analysis moved from the notebook into plain scripts on 2026-11-12 (the notebook is kept but frozen). `download_data.py` writes the data to `data/`; the other scripts read only from there.
+The analysis moved from a notebook into plain scripts on 2026-11-12; the backtest moved from `backtest_v2.ipynb` (now a local, git-ignored notebook that `backtest.py` reproduces) into `calibration.py` and `backtest.py` on 2026-12-02. `download_data.py` writes the data to `data/`; the other scripts read only from there.
 
 | Script | Contents |
 |---|---|
@@ -53,10 +47,8 @@ The analysis moved from the notebook into plain scripts on 2026-11-12 (the noteb
 | `sample.py` | Paper filters, price snapshots, Yes/No observations for both periods (steps 5 and 7 inputs) |
 | `replicate.py --period paper` | Step 6: Tables 1, 2, 4 to 10 and Figures 3, 5, 6, each next to the paper's number |
 | `replicate.py --period oos` | Step 7: the same code on May 2025 to October 2026 |
-| `backtest.py` (to do) | Step 8: rules-based favourite buying, NAV, performance and tail statistics |
-| `calibration.py` (to do) | Step 9: fit on pre-May-2025 data, reliability check, out-of-sample comparison with step 8 |
-
-The settlement portfolio function is the largest piece of new code. Keep it general (any table of entries with instrument, entry date, price, size and settlement value) so `backtest.py` and `calibration.py` share it.
+| `calibration.py` | Step 9: the daily-refit model (fit, standard errors, q̂ and q_lo) and the coefficient stability plot |
+| `backtest.py` | Step 8: universe, entry rule, sizing caps, Taker and hourly Maker execution, NAV, statistics, plots and checks -> `results/backtest/` |
 
 ## Validation targets and risks
 

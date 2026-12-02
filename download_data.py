@@ -9,6 +9,7 @@ Download the Kalshi data used by sample.py and replicate.py.
     .venv/bin/python download_data.py oos-sports   # sports markets, candles and trades, May 2025 to Oct 2026
     .venv/bin/python download_data.py combine  # merge every source into data/markets.parquet and data/candles.parquet
     .venv/bin/python download_data.py fees     # history of series fee changes -> data/fee_changes.parquet
+    .venv/bin/python download_data.py hourly   # hourly candles, paper period only -> data/candles_hourly.parquet
 
 Everything is cached under data/ (git-ignored), one Parquet file per series, so a run that stops
 can be restarted and skips what is already on disk. The market listing is saved as
@@ -177,8 +178,13 @@ def candles_for_market(series_ticker, m):
     else:
         endpoint = f"/series/{series_ticker}/markets/{m['ticker']}/candlesticks"
     page = get(endpoint, start_ts=ts(m["open_time"]), end_ts=ts(m["close_time"]) + 86_400, period_interval=1440)
-    return [{
-        "ticker": m["ticker"],
+    return [candle_row(m["ticker"], c) for c in page.get("candlesticks", [])]
+
+
+def candle_row(ticker, c):
+    """One candle from the API as a flat row (the same columns for daily and hourly candles)."""
+    return {
+        "ticker": ticker,
         "end_period_ts": c["end_period_ts"],
         "price_close": pick(c.get("price"), "close"),
         "price_mean": pick(c.get("price"), "mean"),
@@ -187,7 +193,7 @@ def candles_for_market(series_ticker, m):
         "yes_ask_close": pick(c.get("yes_ask"), "close"),
         "volume": pick(c, "volume"),
         "open_interest": pick(c, "open_interest"),
-    } for c in page.get("candlesticks", [])]
+    }
 
 
 def pull_candles(series_ticker, markets):
@@ -500,6 +506,68 @@ def download_fee_changes():
     print(f"{len(changes):,} fee changes -> data/fee_changes.parquet")
 
 
+# --- Hourly candles, paper period only (Jordan, 2026-11-28) ---
+# Every market in data/markets.parquet that closed before May 2025. Nothing after 30 April 2025 is requested or kept.
+HOURLY = DATA / "candles_hourly"
+HOURLY_END_TIME = dt.datetime(2025, 5, 1, tzinfo=dt.timezone.utc)
+HOURLY_END = int(HOURLY_END_TIME.timestamp())
+MAX_CANDLES = 5_000        # the API refuses a request covering more than 5,000 periods
+
+
+def hourly_candles_for_market(m):
+    """Hourly candles for one paper-period market, in windows of at most 5,000 hours.
+
+    Paper-period markets all settled before the historical cutoff, so they are on the archive endpoint.
+    The API only returns hours with data, so a long market with few trades is still small.
+    """
+    start, end = ts(m["open_time"]), min(ts(m["close_time"]) + 3_600, HOURLY_END)
+    candles = {}
+    while start < end:
+        window_end = min(start + MAX_CANDLES * 3_600, end)
+        page = get(f"/historical/markets/{m['ticker']}/candlesticks", start_ts=start, end_ts=window_end, period_interval=60)
+        for c in page.get("candlesticks", []):
+            if c["end_period_ts"] <= HOURLY_END:                     # strict: nothing after 30 April 2025
+                candles[c["end_period_ts"]] = candle_row(m["ticker"], c)   # keyed, so a window edge is not counted twice
+        start = window_end
+    return list(candles.values())
+
+
+def download_hourly_candles():
+    """Hourly candles for every paper-period market -> data/candles_hourly.parquet.
+
+    Cached in chunks of 500 markets per series (data/candles_hourly/{series}__{i}.parquet), so a run that stops
+    can be restarted and skips the chunks already on disk.
+    """
+    HOURLY.mkdir(exist_ok=True)
+    markets = (
+        pl.read_parquet(DATA / "markets.parquet", columns=["ticker", "series_ticker", "open_time", "close_time"])
+        .with_columns(pl.col("open_time").str.to_datetime(time_zone="UTC").alias("open"),
+                      pl.col("close_time").str.to_datetime(time_zone="UTC").alias("close"))
+        .filter((pl.col("close") < HOURLY_END_TIME) & (pl.col("open") < pl.col("close")))   # a few closed before they opened
+        .drop("open", "close")
+        .sort("ticker")
+    )
+    groups = sorted(markets.partition_by("series_ticker", as_dict=True).items())
+    print(f"Hourly candles for {len(markets):,} paper-period markets in {len(groups):,} series")
+    start = time.time()
+    for n, ((series_ticker,), group) in enumerate(groups, 1):
+        for i, chunk in enumerate(group.iter_slices(500)):
+            path = HOURLY / f"{series_ticker}__{i}.parquet"
+            if path.exists():
+                continue
+            with ThreadPoolExecutor(WORKERS) as pool:
+                rows = [r for rs in pool.map(hourly_candles_for_market, chunk.iter_rows(named=True)) for r in rs]
+            to_text_table(rows).write_parquet(path)
+        if n % 200 == 0:
+            print(f"  {n:,} of {len(groups):,} series done, {(time.time() - start) / 60:.0f} min")
+
+    files = [f for f in sorted(HOURLY.glob("*.parquet")) if pl.read_parquet_schema(f)]   # skip chunks with no candles
+    candles = pl.concat([pl.read_parquet(f) for f in files], how="diagonal_relaxed").unique(["ticker", "end_period_ts"])
+    assert candles["end_period_ts"].cast(pl.Int64).max() <= HOURLY_END, "a candle after 30 April 2025"
+    candles.write_parquet(DATA / "candles_hourly.parquet")
+    print(f"{len(candles):,} hourly candles for {candles['ticker'].n_unique():,} markets -> data/candles_hourly.parquet")
+
+
 # --- One set of tables from every source (Jordan, 2026-11-14) ---
 def combine():
     """Merge the listing and the extra markets into data/markets.parquet and data/candles.parquet.
@@ -547,6 +615,8 @@ if __name__ == "__main__":
         download_events()
     elif sys.argv[1:] == ["fees"]:
         download_fee_changes()
+    elif sys.argv[1:] == ["hourly"]:
+        download_hourly_candles()
     elif sys.argv[1:] == ["combine"]:
         combine()
     elif sys.argv[1:] == ["oos-sports"]:

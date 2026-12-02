@@ -227,4 +227,5 @@ data/
 .DS_Store
 results/
 *.zip
-kalshi_longshot.ipynb
+backtest_v2.ipynb
+CLAUDE.md
